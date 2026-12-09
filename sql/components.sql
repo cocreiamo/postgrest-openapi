@@ -1,13 +1,13 @@
 -- Functions to build the Components Object of the OAS document
 
-create or replace function oas_build_components(schemas text[])
+create or replace function oas_build_components(schemas text[], profile text default null, client_error_format text default null)
 returns jsonb language sql stable as
 $$
 select oas_components_object(
   schemas := oas_build_component_schemas(schemas),
-  parameters := oas_build_component_parameters(schemas),
+  parameters := oas_build_component_parameters(schemas, profile),
   requestBodies := oas_build_request_bodies(schemas),
-  responses := oas_build_response_objects(schemas),
+  responses := oas_build_response_objects(schemas, client_error_format),
   securitySchemes := oas_build_component_security_schemes()
 )
 $$;
@@ -26,11 +26,12 @@ $$;
 create or replace function oas_build_component_schemas_from_tables_and_composite_types(schemas text[])
 returns jsonb language sql stable as
 $$
-with recursive all_rels as (
+-- materialized: read the catalog once, not once per row of the recursion
+with recursive all_rels as materialized (
   select *
   from postgrest_get_all_tables_and_composite_types()
 ),
-all_funcs as (
+all_funcs as materialized (
   select *
   from postgrest_get_all_functions(schemas)
 ),
@@ -67,10 +68,10 @@ all_tables_and_composite_types as (
         case when column_item_data_type is null and column_is_composite then
           oas_build_reference_to_schemas(column_composite_full_name)
         else
-          oas_schema_object(
+          oas_nullable(oas_schema_object(
             description := column_description,
             type := postgrest_pgtype_to_oastype(column_data_type),
-            format := column_data_type::text,
+            format := postgrest_pgtype_to_oasformat(column_data_type),
             maxlength := column_character_maximum_length,
             -- "default" :=  to_jsonb(info.column_default),
             enum := to_jsonb(column_enums),
@@ -83,20 +84,20 @@ all_tables_and_composite_types as (
               else
                 oas_schema_object(
                   type := postgrest_pgtype_to_oastype(column_item_data_type),
-                  format := column_item_data_type::text
+                  format := postgrest_pgtype_to_oasformat(column_item_data_type)
                 )
               end
-          )
+          ), column_is_nullable)
         end order by column_position
     ) as columns
   from recursive_rels_in_schema
   group by table_schema, table_full_name, table_description, is_composite
 )
-select jsonb_object_agg(x.component_name, x.oas_schema)
+select coalesce(jsonb_object_agg(x.component_name, x.oas_schema), '{}')
 from (
   select table_full_name as component_name,
     oas_schema_object(
-      description := table_description,
+      description := postgrest_comment_text(table_description),
       properties := coalesce(columns, '{}'),
       required := required_cols,
       type := 'object'
@@ -163,13 +164,13 @@ aggregated_function_returns as (
   from all_functions_returning_table_out_simple_types
   group by function_schema, function_name, function_full_name, function_description, return_type_is_simple, return_type_name, return_type_item_name
 )
-select jsonb_object_agg(x.component_name, x.oas_schema)
+select coalesce(jsonb_object_agg(x.component_name, x.oas_schema), '{}')
 from (
   select
     'rpc.' || function_full_name as component_name,
     case when not return_type_is_simple then
       oas_schema_object(
-        description := function_description,
+        description := postgrest_comment_text(function_description),
         properties := coalesce(arguments, '{}'),
         type := 'object'
       )
@@ -203,9 +204,11 @@ aggregated_function_arguments as (
       case when argument_item_type_name is null and argument_is_composite then
         oas_build_reference_to_schemas(argument_composite_full_name)
       else
-        oas_schema_object(
+        -- an argument of a function that is not STRICT may be null
+        oas_nullable(oas_schema_object(
           type := postgrest_pgtype_to_oastype(argument_type_name),
-          format := argument_type_name::text,
+          format := postgrest_pgtype_to_oasformat(argument_type_name),
+          pattern := postgrest_pgtype_value_pattern(argument_type_name),
           items :=
             case
             when argument_item_type_name is null then
@@ -215,25 +218,27 @@ aggregated_function_arguments as (
             else
               oas_schema_object(
                 type := postgrest_pgtype_to_oastype(argument_item_type_name),
-                format := argument_item_type_name::text
+                format := postgrest_pgtype_to_oasformat(argument_item_type_name)
               )
             end
-        )
+        ), not is_strict)
       end order by argument_position
     ) as arguments
   from all_functions_with_arguments
   group by function_schema, function_full_name, function_description
 )
-select jsonb_object_agg(x.component_name, x.oas_schema)
+select coalesce(jsonb_object_agg(x.component_name, x.oas_schema), '{}')
 from (
   select
     'rpc.args.' || function_full_name as component_name,
-    oas_schema_object(
-      description := function_description,
+    -- x-arguments in the comment's OpenAPI fragment refines the arguments' schema (e.g. an integer the function takes
+    -- as numeric, because PostgREST casts a JSON number like 2.0 to integer with an error)
+    oas_merge(oas_schema_object(
+      description := postgrest_comment_text(function_description),
       properties := coalesce(arguments, '{}'),
       type := 'object',
       required := required_arguments
-    ) as oas_schema
+    ), coalesce(postgrest_comment_openapi(function_description) -> 'x-arguments', '{}')) as oas_schema
   from
     aggregated_function_arguments
 ) x;
@@ -358,10 +363,12 @@ $$;
 
 -- Parameters
 
-create or replace function oas_build_component_parameters(schemas text[])
+create or replace function oas_build_component_parameters(schemas text[], profile text default null)
 returns jsonb language sql stable as
 $$
   select oas_build_component_parameters_query_params_from_tables(schemas) ||
+         oas_build_component_parameters_query_params_per_table(schemas) ||
+         oas_build_component_parameters_profile(profile) ||
          oas_build_component_parameters_query_params_from_function_args(schemas) ||
          oas_build_component_parameters_query_params_from_function_ret(schemas) ||
          oas_build_component_parameters_query_params_common() ||
@@ -371,38 +378,82 @@ $$;
 create or replace function oas_build_component_parameters_query_params_from_tables(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg(x.param_name, x.param_schema)
+select coalesce(jsonb_object_agg(x.param_name, x.param_schema), '{}')
 from (
   select format('rowFilter.%1$s.%2$s', table_full_name, column_name) as param_name,
     oas_parameter_object(
       name := column_name,
       "in" := 'query',
+      description := column_description,
       schema := oas_schema_object(
-        type := 'string'
+        type := 'string',
+        pattern := postgrest_pgtype_filter_pattern(column_data_type)
       )
     ) as param_schema
   from (
-    select table_full_name, column_name
+    select table_full_name, column_name, column_description, column_data_type
     from postgrest_get_all_tables_and_composite_types()
     where (
         table_schema = any(schemas)
         and (is_table or is_view)
       )
       -- composite type columns can also be used as row filters if a function returns it
-      or exists (
-        select 1
+      -- (the functions read once, not once per column)
+      or table_oid in (
+        select return_type_composite_relid
         from postgrest_get_all_functions(schemas)
-        where return_type_composite_relid = table_oid
       )
   ) _
 ) x;
+$$;
+
+-- select and order of each table, over its own columns (the logic trees stay free text: typed patterns of
+-- every condition made test generators crawl)
+create or replace function oas_build_component_parameters_query_params_per_table(schemas text[])
+returns jsonb language sql stable as
+$$
+select coalesce(jsonb_object_agg(x.param_name, x.param_schema), '{}')
+from (
+  select format('%1$s.%2$s', p.name, table_full_name) as param_name,
+    oas_parameter_object(
+      name := p.name,
+      "in" := 'query',
+      description := p.description,
+      explode := false,
+      schema := oas_schema_object(type := 'string', pattern := format(p.pattern, columns))
+    ) as param_schema
+  from (
+    select table_full_name,
+      '(' || string_agg(column_name, '|' order by column_position) || ')' as columns
+    from postgrest_get_all_tables_and_composite_types()
+    where table_schema = any(schemas) and (is_table or is_view)
+    group by table_full_name
+  ) t,
+  (values
+    ('select', 'Vertical filtering of columns (empty or *: all)', '^(\*|%1$s(,%1$s)*)?$'),
+    ('order', 'Ordering by column', '^%1$s(\.(asc|desc))?(,%1$s(\.(asc|desc))?)*$')
+  ) p(name, description, pattern)
+) x;
+$$;
+
+-- The version of the API a request selects, when PostgREST serves several schemas (Accept-Profile for reads,
+-- Content-Profile for writes): only this one; without it PostgREST answers with its default schema
+create or replace function oas_build_component_parameters_profile(profile text)
+returns jsonb language sql stable as
+$$
+select case when profile is null then '{}'::jsonb else jsonb_build_object(
+  'acceptProfile', oas_parameter_object(name := 'Accept-Profile', "in" := 'header', description := 'Schema of a read',
+                                        schema := oas_schema_object(type := 'string', enum := jsonb_build_array(profile))),
+  'contentProfile', oas_parameter_object(name := 'Content-Profile', "in" := 'header', description := 'Schema of a write',
+                                         schema := oas_schema_object(type := 'string', enum := jsonb_build_array(profile)))
+) end;
 $$;
 
 -- Builds "rowFilter"s for functions returning TABLE or INOUT/OUT types
 create or replace function oas_build_component_parameters_query_params_from_function_ret(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg(x.param_name, x.param_schema)
+select coalesce(jsonb_object_agg(x.param_name, x.param_schema), '{}')
 from (
   select format('rowFilter.rpc.%1$s.%2$s', function_full_name, argument_name) as param_name,
     oas_parameter_object(
@@ -421,7 +472,7 @@ $$;
 create or replace function oas_build_component_parameters_query_params_from_function_args(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg(x.param_name, x.param_schema)
+select coalesce(jsonb_object_agg(x.param_name, x.param_schema), '{}')
 from (
   select format('rpcParam.%1$s.%2$s', function_full_name, argument_name) as param_name,
     oas_parameter_object(
@@ -438,14 +489,17 @@ from (
             )
           )
         else
-          oas_schema_object(
+          -- x-arguments in the comment's OpenAPI fragment refines the argument here too (the query parameter of GET),
+          -- as it does in the request body's schema (rpc.args.*)
+          oas_merge(oas_schema_object(
             type := argument_oastype,
-            format := argument_type_name::text
-          )
+            format := postgrest_pgtype_to_oasformat(argument_type_name),
+            pattern := postgrest_pgtype_value_pattern(argument_type_name)
+          ), coalesce(postgrest_comment_openapi(function_description) -> 'x-arguments' -> 'properties' -> argument_name, '{}'))
         end
     ) as param_schema
   from (
-    select function_full_name, argument_name, argument_is_required, argument_type_name, argument_is_variadic,
+    select function_full_name, function_description, argument_name, argument_is_required, argument_type_name, argument_is_variadic,
            -- In query parameters, "array" and "object" types have a different format, so we use a generic "string"
            case when postgrest_pgtype_to_oastype(argument_type_name) = any ('{array,object}') then 'string' else postgrest_pgtype_to_oastype(argument_type_name) end as argument_oastype
     from postgrest_get_all_functions(schemas)
@@ -487,18 +541,17 @@ select jsonb_object_agg(name, param_object) from unnest(
       "in" := 'query',
       description := 'Limit the number of rows returned',
       explode := false,
-      schema := oas_schema_object(
-        type := 'integer'
-      )
+      -- PostgreSQL reads it as a bigint: a larger integer is refused (22003)
+      schema := '{"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807}'::jsonb
     ),
     oas_parameter_object(
       name := 'offset',
       "in" := 'query',
-      description := 'Skip a certain number of rows',
+      -- PostgREST reads a negative offset as 0 and ignores one that is not an integer, but an integer outside bigint is
+      -- refused (22003): any value except those
+      description := 'Skip a certain number of rows (an integer; other values are ignored)',
       explode := false,
-      schema := oas_schema_object(
-        type := 'integer'
-      )
+      schema := '{"not": {"allOf": [{"type": "integer"}, {"not": {"minimum": -9223372036854775808, "maximum": 9223372036854775807}}]}}'::jsonb
     ),
     oas_parameter_object(
       name := 'on_conflict',
@@ -779,19 +832,19 @@ $$;
 
 -- Responses
 
-create or replace function oas_build_response_objects(schemas text[])
+create or replace function oas_build_response_objects(schemas text[], client_error_format text default null)
 returns jsonb language sql stable as
 $$
 select oas_build_response_objects_from_tables(schemas) ||
        oas_build_response_objects_from_function_return_types(schemas) ||
-       oas_build_response_objects_common();
+       oas_build_response_objects_common(client_error_format);
 $$;
 
 create or replace function oas_build_response_objects_from_tables(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg(x.not_empty, x.not_empty_response) ||
-       jsonb_object_agg(x.may_be_empty, x.may_be_empty_response)
+select coalesce(jsonb_object_agg(x.not_empty, x.not_empty_response), '{}') ||
+       coalesce(jsonb_object_agg(x.may_be_empty, x.may_be_empty_response), '{}')
 from (
   select 'notEmpty.' || table_full_name as not_empty,
     oas_response_object(
@@ -882,12 +935,17 @@ $$;
 create or replace function oas_build_response_objects_from_function_return_types(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg(x.not_empty, x.not_empty_response)
+select coalesce(jsonb_object_agg(x.not_empty, x.not_empty_response), '{}')
 from (
   select 'rpc.' || function_full_name as not_empty,
     oas_response_object(
       description := 'Media types for RPC ' || function_full_name,
-      content := jsonb_build_object(
+      content := case when return_type_media_type is not null then
+        -- a media type handler (a domain named after the media type): PostgREST answers that media type when asked,
+        -- and application/json otherwise if the domain is json
+        jsonb_build_object(return_type_media_type, oas_media_type_object(schema := '{}'::jsonb))
+        || case when return_type_name in ('json', 'jsonb') then jsonb_build_object('application/json', oas_media_type_object(schema := '{}'::jsonb)) else '{}'::jsonb end
+      else jsonb_build_object(
         'application/json',
         case when return_type_is_set then
           oas_media_type_object(
@@ -895,6 +953,11 @@ from (
               type := 'array',
               items := return_type_reference_schema
             )
+          )
+        when return_type_is_composite then
+          -- one row, or null when the query's row filters leave it out
+          oas_media_type_object(
+            schema := oas_schema_object(anyOf := jsonb_build_array(return_type_reference_schema, oas_schema_object(type := 'null')))
           )
         else
           oas_media_type_object(
@@ -916,7 +979,7 @@ from (
             format := 'csv'
           )
         )
-      )
+      ) end
     ) as not_empty_response
   from (
     select *,
@@ -927,19 +990,44 @@ from (
         oas_build_reference_to_schemas('rpc.' || function_full_name)
       end as return_type_reference_schema
     from (
-      select function_full_name, return_type_is_set, return_type_is_composite, return_type_composite_full_name
+      select function_full_name, return_type_name, return_type_media_type, return_type_is_set, return_type_is_composite, return_type_composite_full_name
       from postgrest_get_all_functions(schemas)
-      group by function_full_name, return_type_is_set, return_type_is_composite, return_type_composite_full_name
+      group by function_full_name, return_type_name, return_type_media_type, return_type_is_set, return_type_is_composite, return_type_composite_full_name
     ) _
   ) _
 ) as x
 $$;
 
-create or replace function oas_build_response_objects_common()
+create or replace function oas_build_response_objects_common(client_error_format text default null)
 returns jsonb language sql stable as
 $$
 select jsonb_build_object(
   'defaultError',
+  case when client_error_format = 'rfc9457' then
+  -- PostgREST with client-error-format = rfc9457: RFC 9457 problem details, PostgREST's members as extensions
+  oas_response_object(
+    description := 'Problem details (RFC 9457)',
+    content := jsonb_build_object(
+      'application/problem+json',
+      oas_media_type_object(
+        schema := oas_schema_object(
+          type := 'object',
+          required := array['type', 'title', 'status'],
+          properties := jsonb_build_object(
+            'type', oas_schema_object(type := 'string', format := 'uri-reference'),
+            'title', oas_schema_object(type := 'string'),
+            'status', oas_schema_object(type := 'integer'),
+            'detail', oas_schema_object(type := 'string'),
+            'instance', oas_schema_object(type := 'string', format := 'uri-reference'),
+            'code', oas_schema_object(type := 'string'),
+            'details', '{}'::jsonb,
+            'hint', '{}'::jsonb
+          )
+        )
+      )
+    )
+  )
+  else
   oas_response_object(
     description := 'Default error reponse',
     content := jsonb_build_object(
@@ -956,7 +1044,8 @@ select jsonb_build_object(
         )
       )
     )
-  ),
+  )
+  end,
   'empty',
   oas_response_object(
     description := 'No media types when response body is empty'
@@ -977,7 +1066,7 @@ $$;
 create or replace function oas_build_request_bodies_from_tables(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg(x.table_full_name, x.oas_req_body)
+select coalesce(jsonb_object_agg(x.table_full_name, x.oas_req_body), '{}')
 from (
   select
     table_full_name,
@@ -1020,7 +1109,7 @@ $$;
 create or replace function oas_build_request_bodies_from_functions(schemas text[])
 returns jsonb language sql stable as
 $$
-select jsonb_object_agg('rpc.' || x.function_full_name, x.oas_req_body)
+select coalesce(jsonb_object_agg('rpc.' || x.function_full_name, x.oas_req_body), '{}')
 from (
   select
     function_full_name,
@@ -1077,14 +1166,8 @@ from (
             'application/x-www-form-urlencoded',
             oas_media_type_object(
               "schema" := oas_build_reference_to_schemas('rpc.args.' || function_full_name)
-            ),
-            'text/csv',
-            oas_media_type_object(
-              "schema" := oas_schema_object(
-                type := 'string',
-                format := 'csv'
-              )
             )
+            -- no text/csv: PostgREST reads named arguments from JSON or a form (docs references/api/functions.rst)
           )
         end
     ) as oas_req_body
